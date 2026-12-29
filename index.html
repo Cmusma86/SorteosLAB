@@ -1,0 +1,1672 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sorteos LAB — Gestión de Rifas por Uso Único</title>
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            brand: {
+              50: '#eef2ff',
+              100: '#e0e7ff',
+              500: '#6366f1',
+              600: '#4f46e5',
+              700: '#4338ca',
+              900: '#312e81'
+            }
+          },
+          fontFamily: {
+            sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif']
+          }
+        }
+      }
+    };
+  </script>
+  <!-- Google Fonts: Inter -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet" />
+
+  <!-- Firebase Compat SDK (Firestore) -->
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+
+  <style>
+    body { font-family: 'Inter', system-ui, -apple-system, sans-serif; }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900 antialiased min-h-screen">
+  <!-- Contenedor Principal de la Aplicación -->
+  <div id="app"></div>
+
+  <!-- Contenedor de Modales -->
+  <div id="modal-root"></div>
+
+  <!-- Contenedor de Notificaciones (Toast) -->
+  <div id="toast-root" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-full px-4 sm:px-0 pointer-events-none"></div>
+
+  <script>
+    // =========================================================================
+    // CONFIGURACIÓN DE FIREBASE (Proyecto: sorteoslab-4ef57)
+    // =========================================================================
+    const FIREBASE_CONFIG = {
+      apiKey: "AIzaSyDgVoSAWnL-9L6uKCVE5oF7SLCBxYJot1s",
+      authDomain: "sorteoslab-4ef57.firebaseapp.com",
+      projectId: "sorteoslab-4ef57",
+      storageBucket: "sorteoslab-4ef57.firebasestorage.app",
+      messagingSenderId: "89265222795",
+      appId: "1:89265222795:web:2938acd6a3b540661e90ce"
+    };
+
+    let db = null;
+    let firebaseReady = false;
+    try {
+      if (window.firebase && FIREBASE_CONFIG.apiKey && !FIREBASE_CONFIG.apiKey.includes('TU_API_KEY')) {
+        if (!firebase.apps.length) {
+          firebase.initializeApp(FIREBASE_CONFIG);
+        }
+        db = firebase.firestore();
+        firebaseReady = true;
+      }
+    } catch (err) {
+      console.warn('Error inicializando Firebase:', err);
+    }
+
+    // =========================================================================
+    // CONSTANTES, MONEDAS, ESTADO GLOBAL Y PERSISTENCIA
+    // =========================================================================
+    const STORAGE_KEY = 'sorteoslab_v4_state';
+    const urlParams = new URLSearchParams(window.location.search);
+    const PUBLIC_RAFFLE_ID = (urlParams.get('rifa') || '').trim();
+    const isPublicViewerMode = PUBLIC_RAFFLE_ID.length > 0;
+    let publicLoadState = isPublicViewerMode ? 'loading' : 'ready';
+    let publicLoadError = '';
+    let cloudSyncStatus = 'idle'; // 'idle' | 'syncing' | 'synced' | 'error'
+    let cloudSyncTimer = null;
+
+    function generateRaffleId() {
+      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+      let id = '';
+      for (let i = 0; i < 12; i++) {
+        id += chars.charAt(Math.floor(Math.random() * chars.length));
+      }
+      return id;
+    }
+
+    const CURRENCY_PRESETS = {
+      COP: { symbol: '$', label: 'Colombia — Pesos (COP $)', country: '+57' },
+      EUR: { symbol: '€', label: 'España — Euros (EUR €)', country: '+34' },
+      USD: { symbol: '$', label: 'Estados Unidos — Dólares (USD $)', country: '+1' },
+      MXN: { symbol: '$', label: 'México — Pesos (MXN $)', country: '+52' }
+    };
+
+    function createEmptyState() {
+      return {
+        raffleId: '',
+        status: 'UNACTIVATED', // 'UNACTIVATED' | 'ACTIVE' | 'LOCKED'
+        activeTab: 'organizer', // 'organizer' | 'board' | 'public'
+        activationCode: '',
+        isDemo: false,
+        config: {
+          title: 'Gran Rifa',
+          prize: 'Premio Principal',
+          digits: 2,
+          totalTickets: 100,
+          pricePerTicket: 30000,
+          currencyCode: 'COP',
+          currencySymbol: '$',
+          defaultCountryCode: '+57',
+          drawType: 'tombola',
+          lotteryName: '',
+          drawDate: '',
+          notes: ''
+        },
+        sales: [],
+        result: null,
+        ui: {
+          search: '',
+          statusFilter: 'all', // 'all' | 'paid' | 'partial' | 'pending'
+          methodFilter: 'all', // 'all' | 'efectivo' | 'transferencia'
+          boardSearch: '',
+          publicQuery: '',
+          publicSearched: false,
+          publicMatchIds: []
+        }
+      };
+    }
+
+    function loadState() {
+      if (isPublicViewerMode) {
+        const base = createEmptyState();
+        base.raffleId = PUBLIC_RAFFLE_ID;
+        base.activeTab = 'public';
+        return base;
+      }
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return createEmptyState();
+        const parsed = JSON.parse(raw);
+        const base = createEmptyState();
+        const merged = {
+          ...base,
+          ...parsed,
+          config: { ...base.config, ...(parsed.config || {}) },
+          ui: { ...base.ui, ...(parsed.ui || {}) },
+          sales: Array.isArray(parsed.sales) ? parsed.sales : []
+        };
+        if (merged.status !== 'UNACTIVATED' && !merged.raffleId) {
+          merged.raffleId = generateRaffleId();
+        }
+        return merged;
+      } catch {
+        return createEmptyState();
+      }
+    }
+
+    let state = loadState();
+
+    // Sincroniza la rifa completa en 1 solo documento de Firestore (1 lectura por visita pública)
+    function syncRaffleToCloud(immediate = false) {
+      if (isPublicViewerMode || !db || state.status === 'UNACTIVATED') return;
+      if (!state.raffleId) state.raffleId = generateRaffleId();
+
+      const runSync = async () => {
+        cloudSyncStatus = 'syncing';
+        try {
+          const publicConfig = {
+            title: state.config.title,
+            prize: state.config.prize,
+            digits: state.config.digits,
+            totalTickets: state.config.totalTickets,
+            pricePerTicket: state.config.pricePerTicket,
+            currencyCode: state.config.currencyCode,
+            currencySymbol: state.config.currencySymbol,
+            defaultCountryCode: state.config.defaultCountryCode,
+            drawType: state.config.drawType,
+            lotteryName: state.config.lotteryName,
+            drawDate: state.config.drawDate,
+            notes: state.config.notes
+          };
+          await db.collection('rifas').doc(state.raffleId).set({
+            raffleId: state.raffleId,
+            status: state.status,
+            config: publicConfig,
+            sales: state.sales,
+            result: state.result || null,
+            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+          });
+          cloudSyncStatus = 'synced';
+        } catch (err) {
+          cloudSyncStatus = 'error';
+          console.warn('Error sincronizando rifa con Firestore:', err);
+        }
+      };
+
+      if (cloudSyncTimer) clearTimeout(cloudSyncTimer);
+      if (immediate) return runSync();
+      cloudSyncTimer = setTimeout(runSync, 600);
+    }
+
+    async function loadPublicRaffleFromCloud() {
+      if (!isPublicViewerMode) return;
+      if (!db) {
+        publicLoadState = 'error';
+        publicLoadError = 'Firebase no está configurado en esta página.';
+        render();
+        return;
+      }
+      publicLoadState = 'loading';
+      publicLoadError = '';
+      render();
+      try {
+        const snap = await db.collection('rifas').doc(PUBLIC_RAFFLE_ID).get();
+        if (!snap.exists) {
+          publicLoadState = 'error';
+          publicLoadError = 'Esta rifa no existe o aún no ha sido publicada por el organizador.';
+          render();
+          return;
+        }
+        const data = snap.data() || {};
+        const base = createEmptyState();
+        state = {
+          ...base,
+          raffleId: PUBLIC_RAFFLE_ID,
+          status: data.status || 'ACTIVE',
+          activeTab: 'public',
+          config: { ...base.config, ...(data.config || {}) },
+          sales: Array.isArray(data.sales) ? data.sales : [],
+          result: data.result || null,
+          ui: { ...base.ui }
+        };
+        publicLoadState = 'ready';
+        render();
+      } catch (err) {
+        publicLoadState = 'error';
+        publicLoadError = 'No se pudo cargar la rifa desde Firebase. Verifica tu conexión.';
+        console.warn('Error cargando rifa pública:', err);
+        render();
+      }
+    }
+
+    function saveState(skipCloudSync = false) {
+      if (isPublicViewerMode) return;
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      } catch (err) {
+        console.warn('No se pudo guardar en localStorage:', err);
+      }
+      if (!skipCloudSync && state.status !== 'UNACTIVATED') {
+        syncRaffleToCloud(false);
+      }
+    }
+
+    // =========================================================================
+    // UTILIDADES, CÁLCULOS, SONIDO, TOAST Y MODALES
+    // =========================================================================
+    function toInt(val, fallback = 0) {
+      const n = parseInt(val, 10);
+      return Number.isNaN(n) ? fallback : n;
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function padNumber(num) {
+      const digits = state.config.digits === 3 ? 3 : 2;
+      return String(num).padStart(digits, '0');
+    }
+
+    function normalizeText(str) {
+      return String(str ?? '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .trim();
+    }
+
+    function normalizePhone(str) {
+      return String(str ?? '').replace(/\D/g, '');
+    }
+
+    function formatMoney(amount) {
+      const symbol = state.config.currencySymbol || '$';
+      const n = Number(amount) || 0;
+      return symbol + n.toLocaleString('es-CO');
+    }
+
+    function getSaleSummary(sale) {
+      const price = Number(state.config.pricePerTicket) || 0;
+      const ticketCount = Array.isArray(sale.tickets) ? sale.tickets.length : 0;
+      const total = ticketCount * price;
+      const paid = (sale.payments || []).reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
+      const saldoPendiente = Math.max(0, total - paid);
+      let status = 'pending';
+      if (total > 0 && paid >= total) status = 'paid';
+      else if (paid > 0) status = 'partial';
+      return { total, paid, saldoPendiente, status };
+    }
+
+    function getTicketMap() {
+      const map = new Map();
+      for (const sale of state.sales) {
+        for (const n of (sale.tickets || [])) {
+          map.set(Number(n), sale);
+        }
+      }
+      return map;
+    }
+
+    function getKPIs() {
+      const totalTickets = Number(state.config.totalTickets) || 100;
+      const price = Number(state.config.pricePerTicket) || 0;
+      const metaTotal = totalTickets * price;
+
+      let soldTickets = 0;
+      let paidTickets = 0;
+      let totalRecaudado = 0;
+      let totalEfectivo = 0;
+      let totalTransferencia = 0;
+
+      for (const sale of state.sales) {
+        const count = (sale.tickets || []).length;
+        soldTickets += count;
+        const s = getSaleSummary(sale);
+        if (s.status === 'paid') paidTickets += count;
+        totalRecaudado += s.paid;
+        for (const p of (sale.payments || [])) {
+          const amt = Number(p.amount) || 0;
+          if (p.method === 'transferencia') totalTransferencia += amt;
+          else totalEfectivo += amt;
+        }
+      }
+
+      const porCobrar = Math.max(0, (soldTickets * price) - totalRecaudado);
+      const pctVendido = totalTickets > 0 ? Math.min(100, Math.round((soldTickets / totalTickets) * 100)) : 0;
+      const pctPagado = totalTickets > 0 ? Math.min(100, Math.round((paidTickets / totalTickets) * 100)) : 0;
+
+      return {
+        totalTickets,
+        soldTickets,
+        paidTickets,
+        metaTotal,
+        totalRecaudado,
+        totalEfectivo,
+        totalTransferencia,
+        porCobrar,
+        pctVendido,
+        pctPagado
+      };
+    }
+
+    function showToast(message, type = 'info') {
+      const root = document.getElementById('toast-root');
+      if (!root) return;
+      const styles = {
+        success: 'bg-emerald-600 text-white',
+        error: 'bg-rose-600 text-white',
+        warning: 'bg-amber-500 text-white',
+        info: 'bg-slate-900 text-white'
+      };
+      const el = document.createElement('div');
+      el.className = `pointer-events-auto px-4 py-3 rounded-2xl shadow-lg text-xs font-semibold transition-all duration-300 ${styles[type] || styles.info}`;
+      el.textContent = message;
+      root.appendChild(el);
+      setTimeout(() => {
+        el.style.opacity = '0';
+        el.style.transform = 'translateY(6px)';
+        setTimeout(() => el.remove(), 300);
+      }, 3600);
+    }
+
+    function closeModal() {
+      const root = document.getElementById('modal-root');
+      if (root) root.innerHTML = '';
+    }
+
+    let audioCtx = null;
+    function getAudioCtx() {
+      if (!audioCtx && (window.AudioContext || window.webkitAudioContext)) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      }
+      return audioCtx;
+    }
+
+    function playTickSound() {
+      try {
+        const ctx = getAudioCtx();
+        if (!ctx) return;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(620, ctx.currentTime);
+        gain.gain.setValueAtTime(0.05, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.04);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.04);
+      } catch {}
+    }
+
+    function playWinBell() {
+      try {
+        const ctx = getAudioCtx();
+        if (!ctx) return;
+        [523.25, 659.25, 783.99, 1046.5].forEach((freq, idx) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          const t = ctx.currentTime + idx * 0.12;
+          osc.frequency.setValueAtTime(freq, t);
+          gain.gain.setValueAtTime(0.12, t);
+          gain.gain.exponentialRampToValueAtTime(0.001, t + 0.55);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(t);
+          osc.stop(t + 0.55);
+        });
+      } catch {}
+    }
+
+    // =========================================================================
+    // FUNCIÓN PRINCIPAL DE RENDERIZADO (render)
+    // =========================================================================
+    function render() {
+      const app = document.getElementById('app');
+      if (!app) return;
+
+      // Modo visitante público (?rifa=ID)
+      if (isPublicViewerMode) {
+        if (publicLoadState === 'loading') {
+          app.innerHTML = `
+            <div class="min-h-screen flex items-center justify-center p-6 bg-slate-50">
+              <div class="bg-white rounded-3xl p-8 border border-slate-200 shadow-sm text-center max-w-sm w-full space-y-3">
+                <div class="w-10 h-10 border-4 border-brand-600 border-t-transparent rounded-full animate-spin mx-auto"></div>
+                <p class="text-sm font-bold text-slate-800">Cargando rifa en vivo...</p>
+                <p class="text-xs text-slate-500">Conectando con Firebase Firestore</p>
+              </div>
+            </div>
+          `;
+          return;
+        }
+        if (publicLoadState === 'error') {
+          app.innerHTML = `
+            <div class="min-h-screen flex items-center justify-center p-6 bg-slate-50">
+              <div class="bg-white rounded-3xl p-8 border border-slate-200 shadow-sm text-center max-w-sm w-full space-y-4">
+                <p class="text-3xl">⚠️</p>
+                <h2 class="text-base font-extrabold text-slate-900">Enlace no disponible</h2>
+                <p class="text-xs text-slate-500">${escapeHtml(publicLoadError)}</p>
+                <button id="btn-retry-public" class="px-5 py-2.5 rounded-xl bg-brand-600 text-white text-xs font-bold hover:bg-brand-700 transition">
+                  Reintentar
+                </button>
+              </div>
+            </div>
+          `;
+          document.getElementById('btn-retry-public')?.addEventListener('click', loadPublicRaffleFromCloud);
+          return;
+        }
+
+        const kpis = getKPIs();
+        app.innerHTML = `
+          <div class="min-h-screen bg-slate-50">
+            <header class="bg-white border-b border-slate-200 sticky top-0 z-20">
+              <div class="max-w-5xl mx-auto px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
+                <div class="flex items-center gap-3 min-w-0">
+                  <div class="w-10 h-10 rounded-2xl bg-brand-600 text-white font-black text-sm flex items-center justify-center shrink-0">SL</div>
+                  <div class="min-w-0">
+                    <h1 class="text-base font-extrabold text-slate-900 truncate">${escapeHtml(state.config.title)}</h1>
+                    <p class="text-[11px] text-slate-500 truncate">Premio: ${escapeHtml(state.config.prize)} · ${state.config.digits} cifras · Boleta: ${formatMoney(state.config.pricePerTicket)}</p>
+                  </div>
+                </div>
+                <button id="btn-refresh-public" class="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition">
+                  🔄 Actualizar progreso
+                </button>
+              </div>
+            </header>
+            <main class="max-w-5xl mx-auto px-4 py-6 space-y-5">
+              ${renderWinnerBanner()}
+              ${renderPublicView(kpis)}
+            </main>
+          </div>
+        `;
+        document.getElementById('btn-refresh-public')?.addEventListener('click', loadPublicRaffleFromCloud);
+        bindMainEvents();
+        return;
+      }
+
+      // Pantalla de activación si no hay licencia activa
+      if (state.status === 'UNACTIVATED') {
+        app.innerHTML = renderActivationScreen();
+        bindActivationEvents();
+        return;
+      }
+
+      // Panel principal del organizador
+      const kpis = getKPIs();
+      const canPlay = kpis.soldTickets >= kpis.totalTickets && kpis.paidTickets >= kpis.totalTickets && state.status !== 'LOCKED';
+
+      app.innerHTML = `
+        <div class="min-h-screen bg-slate-50">
+          <header class="bg-white border-b border-slate-200 sticky top-0 z-20">
+            <div class="max-w-6xl mx-auto px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div class="flex items-center gap-3 min-w-0">
+                <div class="w-11 h-11 rounded-2xl bg-brand-600 text-white font-black text-sm flex items-center justify-center shrink-0">SL</div>
+                <div class="min-w-0">
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <h1 class="text-base sm:text-lg font-extrabold text-slate-900 truncate">${escapeHtml(state.config.title)}</h1>
+                    <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                      state.status === 'LOCKED' ? 'bg-slate-200 text-slate-700' : 'bg-emerald-100 text-emerald-700'
+                    }">${state.status === 'LOCKED' ? '● Finalizada' : '● Licencia Activa'}</span>
+                    ${state.isDemo ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-700">🧪 Demo</span>' : ''}
+                  </div>
+                  <p class="text-xs text-slate-500 truncate">Premio: <strong>${escapeHtml(state.config.prize)}</strong> · ${state.config.digits} cifras (${kpis.totalTickets} cupos) · Boleta: <strong>${formatMoney(state.config.pricePerTicket)}</strong></p>
+                </div>
+              </div>
+              <div class="flex items-center gap-2 flex-wrap">
+                <button id="btn-open-config" class="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition">⚙️ Configurar</button>
+                ${state.isDemo && state.status !== 'LOCKED' ? '<button id="btn-demo-fill" class="px-3.5 py-2 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-800 text-xs font-bold transition">⚡ Simular 100%</button>' : ''}
+                <button id="btn-open-tombola" ${canPlay ? '' : 'disabled'} title="${canPlay ? 'Listo para iniciar el sorteo' : 'Requiere 100% vendido y 100% pagado'}" class="px-3.5 py-2 rounded-xl text-xs font-bold transition ${
+                  canPlay ? 'bg-brand-600 hover:bg-brand-700 text-white shadow-sm cursor-pointer' : 'bg-slate-200 text-slate-400 opacity-70 cursor-not-allowed'
+                }">🎲 Jugar Tómbola</button>
+              </div>
+            </div>
+            <div class="max-w-6xl mx-auto px-4 flex gap-1 overflow-x-auto no-scrollbar border-t border-slate-100">
+              ${[
+                { id: 'organizer', label: '📋 Panel Organizador' },
+                { id: 'board', label: '🔢 Tablero de Números' },
+                { id: 'public', label: '🌐 Enlace Público' }
+              ].map(t => `
+                <button data-tab="${t.id}" class="tab-btn px-4 py-3 text-xs font-bold border-b-2 transition whitespace-nowrap ${
+                  state.activeTab === t.id
+                    ? 'border-brand-600 text-brand-600'
+                    : 'border-transparent text-slate-500 hover:text-slate-800'
+                }">${t.label}</button>
+              `).join('')}
+            </div>
+          </header>
+
+          <main class="max-w-6xl mx-auto px-4 py-6 space-y-5">
+            ${renderWinnerBanner()}
+            ${state.activeTab === 'organizer'
+              ? renderOrganizerView(kpis)
+              : state.activeTab === 'board'
+                ? renderBoardView()
+                : renderPublicView(kpis)}
+          </main>
+        </div>
+      `;
+
+      bindMainEvents();
+    }
+
+    // =========================================================================
+    // PANTALLA 1: ACTIVACIÓN POR CÓDIGO ÚNICO (DISEÑO ORIGINAL + FIRESTORE)
+    // =========================================================================
+    let selectedPlanDigits = 2;
+    let selectedCurrency = 'COP';
+    let selectedCountryCode = CURRENCY_PRESETS.COP.country;
+
+    function renderActivationScreen() {
+      const is2D = selectedPlanDigits === 2;
+      const preset = CURRENCY_PRESETS[selectedCurrency] || CURRENCY_PRESETS.COP;
+
+      return `
+        <div class="min-h-screen bg-[#0b1120] flex items-center justify-center p-4 sm:p-6">
+          <div class="max-w-2xl w-full bg-white rounded-3xl shadow-2xl overflow-hidden border border-slate-200">
+            <!-- Barra superior de estado -->
+            <div class="px-6 py-3.5 border-b border-slate-100 flex items-center justify-between gap-3 flex-wrap">
+              <div class="flex items-center gap-2">
+                <span class="w-2.5 h-2.5 rounded-full bg-rose-500 inline-block"></span>
+                <span class="text-xs font-extrabold tracking-wide text-slate-800 uppercase">LICENCIA: SIN ACTIVAR</span>
+              </div>
+              <span class="text-[11px] font-medium text-slate-400">1 código = 1 rifa (se bloquea al finalizar)</span>
+            </div>
+
+            <form id="activation-form" class="p-6 sm:p-7 space-y-5">
+              <!-- 1. Planes de arrendamiento -->
+              <div class="space-y-2.5">
+                <p class="text-[11px] font-extrabold tracking-wider text-slate-500 uppercase">1. ELIGE TU PLAN DE ARRENDAMIENTO</p>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <button type="button" data-plan="2"
+                    class="plan-card text-left p-4 rounded-2xl border-2 transition ${
+                      is2D
+                        ? 'border-brand-600 bg-indigo-50/40 ring-1 ring-brand-500/20'
+                        : 'border-slate-200 bg-white hover:border-slate-300'
+                    }">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-sm font-extrabold text-slate-900">Rifa de 2 cifras</span>
+                      <span class="text-sm font-extrabold text-brand-600">$20.000</span>
+                    </div>
+                    <p class="text-[11px] text-slate-500 mt-1">Números 00–99 (cupos personalizables)</p>
+                    <p class="text-[11px] font-semibold text-emerald-600 mt-1.5">✓ 20, 30, 50 o 100 números</p>
+                  </button>
+
+                  <button type="button" data-plan="3"
+                    class="plan-card text-left p-4 rounded-2xl border-2 transition ${
+                      !is2D
+                        ? 'border-brand-600 bg-indigo-50/40 ring-1 ring-brand-500/20'
+                        : 'border-slate-200 bg-white hover:border-slate-300'
+                    }">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-sm font-extrabold text-slate-900">Rifa de 3 cifras</span>
+                      <span class="text-sm font-extrabold text-brand-600">$50.000</span>
+                    </div>
+                    <p class="text-[11px] text-slate-500 mt-1">Números 000–999 (1.000 cupos)</p>
+                    <p class="text-[11px] font-semibold text-emerald-600 mt-1.5">✓ Bloques de 100 y buscador directo</p>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Nombre / Premio -->
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1.5">Nombre / Premio de la rifa *</label>
+                <input id="act-title" type="text" required placeholder="Ej: Moto" value="Moto"
+                  class="w-full px-4 py-2.5 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-brand-500" />
+              </div>
+
+              <!-- Precio y Cantidad de cupos -->
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1.5">Precio exacto por cupo ($) *</label>
+                  <input id="act-price" type="number" min="1" required value="20000"
+                    class="w-full px-4 py-2.5 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-brand-500" />
+                </div>
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1.5">
+                    Cantidad de cupos (${is2D ? '2 cifras' : '3 cifras'})
+                  </label>
+                  ${is2D ? `
+                    <select id="act-total-tickets" class="w-full px-4 py-2.5 rounded-xl border border-slate-300 text-sm bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-brand-500">
+                      <option value="100" selected>100 números (00–99)</option>
+                      <option value="50">50 números (00–49)</option>
+                      <option value="30">30 números (00–29)</option>
+                      <option value="20">20 números (00–19)</option>
+                    </select>
+                  ` : `
+                    <input id="act-total-tickets" type="text" readonly value="1000 números (000–999)"
+                      class="w-full px-4 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-sm text-slate-600 cursor-not-allowed" />
+                  `}
+                </div>
+              </div>
+
+              <!-- País / Moneda e Indicativo -->
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1.5">País / Moneda</label>
+                  <select id="act-currency" class="w-full px-4 py-2.5 rounded-xl border border-slate-300 text-sm bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-brand-500">
+                    ${Object.entries(CURRENCY_PRESETS).map(([code, p]) => `<option value="${code}" ${code === selectedCurrency ? 'selected' : ''}>${p.label}</option>`).join('')}
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1.5">Indicativo de WhatsApp por defecto</label>
+                  <input id="act-country-code" type="text" value="${escapeHtml(selectedCountryCode || preset.country)}"
+                    class="w-full px-4 py-2.5 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-brand-500" />
+                </div>
+              </div>
+
+              <!-- Modalidad de sorteo y Fecha -->
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1.5">Modalidad de sorteo</label>
+                  <select id="act-draw-type" class="w-full px-4 py-2.5 rounded-xl border border-slate-300 text-sm bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-brand-500">
+                    <option value="tombola">Sorteo interno con tómbola</option>
+                    <option value="lottery">Lotería externa</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-xs font-bold text-slate-700 mb-1.5">Fecha del sorteo (opcional)</label>
+                  <input id="act-draw-date" type="date"
+                    class="w-full px-4 py-2.5 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-brand-500" />
+                </div>
+              </div>
+
+              <!-- Notas / Reglas -->
+              <div>
+                <label class="block text-xs font-bold text-slate-700 mb-1.5">Notas / Reglas del sorteo (opcional)</label>
+                <input id="act-notes" type="text" placeholder="Ej: Se juega apenas se complete el 100% de los cupos pagados"
+                  class="w-full px-4 py-2.5 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-brand-500" />
+              </div>
+
+              <!-- Caja de código de activación -->
+              <div class="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-2.5">
+                <label class="block text-xs font-bold text-slate-700">Código de activación de un solo uso *</label>
+                <div class="flex flex-col sm:flex-row gap-2.5">
+                  <input id="act-code" type="text" required placeholder="INGRESA TU CÓDIGO DE ACTIVACIÓN"
+                    class="flex-1 px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-sm font-mono uppercase tracking-wider focus:outline-none focus:ring-2 focus:ring-brand-500" />
+                  <button id="btn-activate" type="submit"
+                    class="px-6 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white font-bold text-sm shadow-sm transition shrink-0">
+                    Activar Rifa
+                  </button>
+                </div>
+                <p class="text-[11px] font-medium ${firebaseReady ? 'text-emerald-600' : 'text-amber-600'}">
+                  ${firebaseReady
+                    ? '🟢 Conectado a Firebase Firestore (sorteoslab-4ef57) — listo para validar códigos reales.'
+                    : '⚠️ Pendiente configurar FIREBASE_CONFIG en el código para validar códigos reales.'}
+                </p>
+              </div>
+            </form>
+          </div>
+        </div>
+      `;
+    }
+
+    function bindActivationEvents() {
+      // Cambio de plan (2 cifras / 3 cifras)
+      document.querySelectorAll('.plan-card').forEach(card => {
+        card.addEventListener('click', () => {
+          selectedPlanDigits = toInt(card.dataset.plan, 2);
+          render();
+        });
+      });
+
+      // Actualización automática del indicativo al cambiar País / Moneda
+      document.getElementById('act-currency')?.addEventListener('change', (e) => {
+        selectedCurrency = e.target.value;
+        const preset = CURRENCY_PRESETS[selectedCurrency] || CURRENCY_PRESETS.COP;
+        selectedCountryCode = preset.country;
+        const ccInput = document.getElementById('act-country-code');
+        if (ccInput) ccInput.value = preset.country;
+      });
+
+      document.getElementById('act-country-code')?.addEventListener('input', (e) => {
+        selectedCountryCode = e.target.value.trim();
+      });
+
+      // Envío y validación del código en Firestore
+      document.getElementById('activation-form')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const code = (document.getElementById('act-code')?.value || '').trim().toUpperCase();
+        const title = (document.getElementById('act-title')?.value || 'Gran Rifa').trim();
+        const prize = title;
+        const price = Math.max(1, toInt(document.getElementById('act-price')?.value, 20000));
+        const currencyCode = document.getElementById('act-currency')?.value || 'COP';
+        const preset = CURRENCY_PRESETS[currencyCode] || CURRENCY_PRESETS.COP;
+        const defaultCountryCode = (document.getElementById('act-country-code')?.value || preset.country).trim();
+        const drawType = document.getElementById('act-draw-type')?.value || 'tombola';
+        const drawDate = document.getElementById('act-draw-date')?.value || '';
+        const notes = (document.getElementById('act-notes')?.value || '').trim();
+        const selectedTicketsEl = document.getElementById('act-total-tickets');
+        const chosen2DTickets = toInt(selectedTicketsEl?.value, 100);
+
+        if (!code) return showToast('Escribe un código de activación.', 'warning');
+
+        const btn = document.getElementById('btn-activate');
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = 'Verificando...';
+        }
+
+        let digits = selectedPlanDigits;
+        let isDemo = false;
+
+        try {
+          if (!db) throw new Error('Firebase no está disponible.');
+          const ref = db.collection('codigos').doc(code);
+          const snap = await ref.get();
+          if (!snap.exists) {
+            showToast('Código inválido o no encontrado en Firebase.', 'error');
+            if (btn) { btn.disabled = false; btn.textContent = 'Activar Rifa'; }
+            return;
+          }
+          const data = snap.data() || {};
+          if (data.usado === true) {
+            showToast('Este código ya fue utilizado.', 'error');
+            if (btn) { btn.disabled = false; btn.textContent = 'Activar Rifa'; }
+            return;
+          }
+          digits = data.digits === 3 ? 3 : 2;
+          isDemo = data.esDemo === true;
+          await ref.update({ usado: true, usadoEn: firebase.firestore.FieldValue.serverTimestamp() });
+        } catch (err) {
+          console.warn('Error validando código:', err);
+          showToast('No se pudo validar el código en Firestore.', 'error');
+          if (btn) { btn.disabled = false; btn.textContent = 'Activar Rifa'; }
+          return;
+        }
+
+        const totalTickets = digits === 3 ? 1000 : ([20, 30, 50, 100].includes(chosen2DTickets) ? chosen2DTickets : 100);
+        state = createEmptyState();
+        state.raffleId = generateRaffleId();
+        state.status = 'ACTIVE';
+        state.activationCode = code;
+        state.isDemo = isDemo;
+        state.config = {
+          ...state.config,
+          title,
+          prize,
+          digits,
+          totalTickets,
+          pricePerTicket: price,
+          currencyCode,
+          currencySymbol: preset.symbol,
+          defaultCountryCode,
+          drawType,
+          drawDate,
+          notes
+        };
+        saveState();
+        syncRaffleToCloud(true);
+        showToast(`¡Rifa activada con ${totalTickets} números (${digits} cifras)!`, 'success');
+        render();
+      });
+    }
+
+    // =========================================================================
+    // BANNER DE GANADOR
+    // =========================================================================
+    function renderWinnerBanner() {
+      const r = state.result;
+      if (!r) return '';
+      return `
+        <section class="bg-gradient-to-r from-indigo-600 to-purple-600 text-white rounded-3xl p-6 shadow-lg flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div class="space-y-1">
+            <span class="inline-block px-2.5 py-0.5 rounded-full bg-white/20 text-[11px] font-bold">🏆 Resultado Oficial</span>
+            <h2 class="text-2xl font-black">Número Ganador: #${padNumber(r.winningNumber)}</h2>
+            <p class="text-sm text-indigo-100">Ganador: <strong class="text-white">${escapeHtml(r.winnerName || 'N/A')}</strong></p>
+          </div>
+          <div class="text-right text-xs text-indigo-100">
+            <p>Rifa bloqueada y finalizada</p>
+            <p class="opacity-80">${escapeHtml(r.date || '')}</p>
+          </div>
+        </section>
+      `;
+    }
+
+    // =========================================================================
+    // PANTALLA 2: PANEL ORGANIZADOR
+    // =========================================================================
+    function renderOrganizerView(kpis) {
+      const searchQ = normalizeText(state.ui.search);
+      const statusF = state.ui.statusFilter || 'all';
+      const methodF = state.ui.methodFilter || 'all';
+
+      const filtered = state.sales.filter(sale => {
+        const s = getSaleSummary(sale);
+        if (statusF !== 'all' && s.status !== statusF) return false;
+        if (methodF !== 'all') {
+          const hasMethod = (sale.payments || []).some(p => p.method === methodF);
+          if (!hasMethod) return false;
+        }
+        if (searchQ) {
+          const inName = normalizeText(sale.name).includes(searchQ);
+          const inPhone = normalizePhone(sale.phone).includes(normalizePhone(searchQ) || '___');
+          const inNums = (sale.tickets || []).some(n => padNumber(n).includes(searchQ));
+          if (!inName && !inPhone && !inNums) return false;
+        }
+        return true;
+      });
+
+      return `
+        <!-- KPIs -->
+        <section class="grid grid-cols-2 lg:grid-cols-5 gap-3">
+          <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm">
+            <p class="text-[11px] font-semibold text-slate-500">Progreso vendido</p>
+            <p class="text-2xl font-black text-brand-600 mt-1">${kpis.pctVendido}%</p>
+            <p class="text-[11px] text-slate-400 mt-0.5">${kpis.soldTickets} / ${kpis.totalTickets} cupos</p>
+          </div>
+          <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm">
+            <p class="text-[11px] font-semibold text-slate-500">Total recaudado</p>
+            <p class="text-2xl font-black text-emerald-600 mt-1">${formatMoney(kpis.totalRecaudado)}</p>
+            <p class="text-[11px] text-slate-400 mt-0.5">Meta: ${formatMoney(kpis.metaTotal)}</p>
+          </div>
+          <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm">
+            <p class="text-[11px] font-semibold text-slate-500">En efectivo</p>
+            <p class="text-2xl font-black text-slate-900 mt-1">${formatMoney(kpis.totalEfectivo)}</p>
+            <p class="text-[11px] text-slate-400 mt-0.5">Abonos en mano</p>
+          </div>
+          <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm">
+            <p class="text-[11px] font-semibold text-slate-500">Transferencia</p>
+            <p class="text-2xl font-black text-brand-600 mt-1">${formatMoney(kpis.totalTransferencia)}</p>
+            <p class="text-[11px] text-slate-400 mt-0.5">Abonos en banco</p>
+          </div>
+          <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm col-span-2 lg:col-span-1">
+            <p class="text-[11px] font-semibold text-slate-500">Por cobrar</p>
+            <p class="text-2xl font-black text-amber-500 mt-1">${formatMoney(kpis.porCobrar)}</p>
+            <p class="text-[11px] text-slate-400 mt-0.5">${kpis.paidTickets} cupos saldados</p>
+          </div>
+        </section>
+
+        <!-- Barra de Progreso -->
+        <section class="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm space-y-2">
+          <div class="flex items-center justify-between text-xs font-bold">
+            <span class="text-slate-700">Avance hacia el 100% para habilitar el sorteo</span>
+            <span class="text-brand-600">${kpis.pctVendido}% vendidos · ${kpis.pctPagado}% pagados</span>
+          </div>
+          <div class="w-full h-3 rounded-full bg-slate-100 overflow-hidden">
+            <div class="h-full bg-gradient-to-r from-brand-500 to-indigo-600 rounded-full transition-all duration-300" style="width:${kpis.pctVendido}%"></div>
+          </div>
+        </section>
+
+        <!-- Controles y Filtros -->
+        <section class="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm space-y-3">
+          <div class="flex flex-col sm:flex-row gap-3 justify-between">
+            <input id="org-search" type="text" placeholder="Buscar por nombre, teléfono o número..."
+              value="${escapeHtml(state.ui.search || '')}"
+              class="flex-1 px-4 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500" />
+            ${state.status !== 'LOCKED' ? `
+              <button id="btn-new-sale" class="px-5 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold shadow-sm transition shrink-0">
+                + Asignar cupos
+              </button>
+            ` : ''}
+          </div>
+          <div class="flex flex-wrap items-center gap-2 text-[11px]">
+            <span class="font-bold text-slate-400 mr-1">ESTADO:</span>
+            ${[
+              { id: 'all', label: 'Todos' },
+              { id: 'paid', label: 'Pagados' },
+              { id: 'partial', label: 'Abono parcial' },
+              { id: 'pending', label: 'Pendientes' }
+            ].map(f => `
+              <button data-status="${f.id}" class="filter-status-btn px-3 py-1 rounded-full font-bold transition ${
+                statusF === f.id ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+              }">${f.label}</button>
+            `).join('')}
+            <span class="font-bold text-slate-400 ml-2 mr-1">MÉTODO:</span>
+            ${[
+              { id: 'all', label: 'Todos' },
+              { id: 'efectivo', label: 'Efectivo' },
+              { id: 'transferencia', label: 'Transferencia' }
+            ].map(f => `
+              <button data-method="${f.id}" class="filter-method-btn px-3 py-1 rounded-full font-bold transition ${
+                methodF === f.id ? 'bg-brand-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+              }">${f.label}</button>
+            `).join('')}
+          </div>
+        </section>
+
+        <!-- Lista de Participantes -->
+        <section class="space-y-3">
+          ${filtered.length === 0 ? `
+            <div class="bg-white rounded-2xl p-8 border border-slate-200 text-center text-xs text-slate-500">
+              No hay participantes que coincidan con los filtros actuales.
+            </div>
+          ` : filtered.map(sale => {
+            const s = getSaleSummary(sale);
+            const badge = s.status === 'paid'
+              ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-700">Pagado</span>'
+              : s.status === 'partial'
+                ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-700">Abono parcial</span>'
+                : '<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-700">Pendiente</span>';
+            return `
+              <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div class="space-y-1 min-w-0">
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <h3 class="font-bold text-slate-900 text-sm">${escapeHtml(sale.name)}</h3>
+                    ${badge}
+                  </div>
+                  <p class="text-xs text-slate-500">${escapeHtml(sale.phone || 'Sin teléfono')}</p>
+                  <div class="flex flex-wrap gap-1 pt-1">
+                    ${(sale.tickets || []).sort((a,b)=>a-b).map(n => `<span class="px-2 py-0.5 rounded-lg bg-indigo-50 text-indigo-700 font-mono font-bold text-xs">${padNumber(n)}</span>`).join('')}
+                  </div>
+                </div>
+                <div class="flex sm:flex-col items-center sm:items-end justify-between gap-2 shrink-0">
+                  <div class="text-right">
+                    <p class="text-xs font-bold text-slate-800">${formatMoney(s.paid)} <span class="text-slate-400 font-normal">/ ${formatMoney(s.total)}</span></p>
+                    ${s.saldoPendiente > 0 ? `<p class="text-[11px] font-semibold text-amber-600">Saldo: ${formatMoney(s.saldoPendiente)}</p>` : ''}
+                  </div>
+                  <div class="flex gap-1.5 flex-wrap justify-end">
+                    <button data-wa-id="${sale.id}" class="btn-wa-receipt px-3 py-1.5 rounded-lg bg-green-600 hover:bg-green-700 text-white text-[11px] font-bold transition">📲 WhatsApp</button>
+                    ${state.status !== 'LOCKED' ? `
+                      ${s.saldoPendiente > 0 ? `<button data-pay-id="${sale.id}" class="btn-add-pay px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[11px] font-bold transition">+ Abono</button>` : ''}
+                      <button data-del-id="${sale.id}" class="btn-del-sale px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 text-[11px] font-bold transition">Eliminar</button>
+                    ` : ''}
+                  </div>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </section>
+      `;
+    }
+
+    // =========================================================================
+    // PANTALLA 3: TABLERO DE NÚMEROS
+    // =========================================================================
+    function renderBoardView() {
+      const map = getTicketMap();
+      const total = state.config.totalTickets || 100;
+      const q = (state.ui.boardSearch || '').trim();
+      const items = [];
+      for (let i = 0; i < total; i++) {
+        const label = padNumber(i);
+        if (q && !label.includes(q)) continue;
+        const owner = map.get(i);
+        let cls = 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100';
+        if (owner) {
+          const s = getSaleSummary(owner);
+          cls = s.status === 'paid'
+            ? 'bg-indigo-600 border-indigo-600 text-white hover:bg-indigo-700'
+            : 'bg-amber-100 border-amber-300 text-amber-800 hover:bg-amber-200';
+        }
+        items.push(`<button data-num="${i}" class="board-num-btn py-2.5 rounded-xl border text-xs font-mono font-bold transition ${cls}">${label}</button>`);
+      }
+
+      return `
+        <section class="bg-white rounded-3xl p-5 border border-slate-200 shadow-sm space-y-4">
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 class="text-base font-extrabold text-slate-900">Tablero completo (${total} números)</h2>
+              <p class="text-xs text-slate-500">Verde = libre · Amarillo = abono/pendiente · Índigo = pagado</p>
+            </div>
+            <input id="board-search" type="text" placeholder="Buscar número..." value="${escapeHtml(q)}"
+              class="px-3.5 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-brand-500 w-full sm:w-48" />
+          </div>
+          <div class="grid grid-cols-5 sm:grid-cols-10 gap-2 max-h-[60vh] overflow-y-auto pr-1">
+            ${items.join('')}
+          </div>
+        </section>
+      `;
+    }
+
+    // =========================================================================
+    // PANTALLA 4: VISTA PÚBLICA (PROGRESO + CONSULTA EXACTA NO PREDICTIVA)
+    // =========================================================================
+    function renderPublicView(kpis) {
+      const searched = !!state.ui.publicSearched;
+      const matches = (state.ui.publicMatchIds || [])
+        .map(id => state.sales.find(s => s.id === id))
+        .filter(Boolean);
+
+      return `
+        <section class="bg-white rounded-3xl p-5 sm:p-7 border border-slate-200 shadow-sm space-y-6">
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 class="text-xl font-extrabold text-slate-900">Vista Pública para Participantes</h2>
+              <p class="text-xs text-slate-500">Consulta exacta por nombre completo o teléfono (no predictiva para proteger datos).</p>
+              ${!isPublicViewerMode && state.raffleId ? `
+                <p class="text-[11px] font-mono text-slate-400 mt-1">
+                  ID público: <strong class="text-slate-600">${escapeHtml(state.raffleId)}</strong>
+                  ${cloudSyncStatus === 'synced' ? ' · <span class="text-emerald-600 font-sans font-semibold">☁️ Sincronizado</span>' : ''}
+                </p>
+              ` : ''}
+            </div>
+            ${!isPublicViewerMode ? `
+              <div class="flex items-center gap-2 flex-wrap shrink-0">
+                <button id="btn-sync-cloud" class="px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold transition">
+                  ☁️ Sincronizar ahora
+                </button>
+                <button id="btn-copy-link" class="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition">
+                  🔗 Copiar enlace público
+                </button>
+              </div>
+            ` : ''}
+          </div>
+
+          <div class="bg-slate-50 rounded-2xl p-4 border border-slate-100 space-y-2">
+            <div class="flex justify-between text-xs font-bold">
+              <span class="text-slate-700">Progreso de la rifa</span>
+              <span class="text-brand-600">${kpis.pctVendido}% vendido (${kpis.soldTickets}/${kpis.totalTickets})</span>
+            </div>
+            <div class="w-full h-3 rounded-full bg-slate-200 overflow-hidden">
+              <div class="h-full bg-brand-600 rounded-full transition-all" style="width:${kpis.pctVendido}%"></div>
+            </div>
+          </div>
+
+          ${state.result ? `
+            <div class="p-4 rounded-2xl bg-gradient-to-r from-amber-50 to-yellow-50 border border-amber-200 flex items-center justify-between gap-3 flex-wrap">
+              <div>
+                <p class="text-[11px] font-extrabold uppercase tracking-wider text-amber-700">🏆 Ganador Oficial del Sorteo</p>
+                <p class="text-base font-black text-slate-900 mt-0.5">${escapeHtml(state.result.winnerName || 'N/A')} · Número #${padNumber(state.result.winningNumber)}</p>
+              </div>
+              <span class="text-[11px] font-semibold text-amber-700">${escapeHtml(state.result.date || '')}</span>
+            </div>
+          ` : ''}
+
+          <form id="public-lookup-form" class="flex flex-col sm:flex-row gap-2">
+            <input id="public-query-input" type="text"
+              placeholder="Escribe tu nombre completo o teléfono exacto..."
+              value="${escapeHtml(state.ui.publicQuery || '')}"
+              class="flex-1 px-4 py-3 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500" />
+            <button type="submit" class="px-6 py-3 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-bold transition shrink-0">
+              Consultar mis cupos
+            </button>
+          </form>
+
+          ${searched ? `
+            <div class="space-y-3">
+              ${matches.length === 0 ? `
+                <div class="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-xs text-slate-600 text-center">
+                  No se encontraron registros con ese dato exacto. Verifica que esté escrito tal como te registraste.
+                </div>
+              ` : matches.map(m => {
+                const s = getSaleSummary(m);
+                return `
+                  <div class="p-4 rounded-2xl bg-indigo-50/70 border border-indigo-200 space-y-2">
+                    <div class="flex items-center justify-between flex-wrap gap-2">
+                      <h3 class="font-extrabold text-slate-900 text-sm">${escapeHtml(m.name)}</h3>
+                      <span class="px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                        s.status === 'paid' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'
+                      }">${s.status === 'paid' ? 'Pagado al 100%' : 'Saldo pendiente: ' + formatMoney(s.saldoPendiente)}</span>
+                    </div>
+                    <div class="flex flex-wrap gap-1.5">
+                      ${(m.tickets || []).sort((a,b)=>a-b).map(n => `<span class="px-2.5 py-1 rounded-lg bg-white border border-indigo-200 font-mono font-bold text-xs text-indigo-700">#${padNumber(n)}</span>`).join('')}
+                    </div>
+                    <p class="text-[11px] text-slate-600">Abonado: <strong>${formatMoney(s.paid)}</strong> de <strong>${formatMoney(s.total)}</strong></p>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          ` : ''}
+        </section>
+      `;
+    }
+
+    function getPublicShareUrl() {
+      if (!state.raffleId) state.raffleId = generateRaffleId();
+      const base = window.location.href.split('?')[0].split('#')[0];
+      return `${base}?rifa=${encodeURIComponent(state.raffleId)}`;
+    }
+
+    function copyPublicLink() {
+      const url = getPublicShareUrl();
+      syncRaffleToCloud(true);
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = url;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+        if (window.location.protocol === 'file:') {
+          showToast('Enlace copiado (súbelo a Netlify/Firebase Hosting para abrirlo desde otros móviles).', 'warning');
+        } else {
+          showToast('Enlace público real copiado al portapapeles.', 'success');
+        }
+      } catch {
+        showToast('No se pudo copiar automáticamente.', 'warning');
+      }
+    }
+
+    // =========================================================================
+    // MODALES: ASIGNAR CUPOS, ABONO, CONFIGURACIÓN, TÓMBOLA
+    // =========================================================================
+    function openNewSaleModal() {
+      const root = document.getElementById('modal-root');
+      if (!root) return;
+      const map = getTicketMap();
+      const freeCount = (state.config.totalTickets || 100) - map.size;
+
+      root.innerHTML = `
+        <div class="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-40 flex items-center justify-center p-4">
+          <div class="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+            <div class="flex items-center justify-between">
+              <h3 class="text-lg font-extrabold text-slate-900">Asignar cupos</h3>
+              <button id="modal-close" class="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 font-bold">×</button>
+            </div>
+            <p class="text-xs text-slate-500">Disponibles: <strong>${freeCount}</strong> · Valor por boleta: <strong>${formatMoney(state.config.pricePerTicket)}</strong></p>
+            <form id="sale-form" class="space-y-3">
+              <input id="sale-name" type="text" required placeholder="Nombre completo del participante"
+                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500" />
+              <input id="sale-phone" type="text" placeholder="Teléfono (ej: 3001234567)"
+                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500" />
+              <div class="grid grid-cols-2 gap-2">
+                <div>
+                  <label class="block text-[11px] font-bold text-slate-600 mb-1">Números (ej: 05, 12)</label>
+                  <input id="sale-nums" type="text" placeholder="Opcional si es azar"
+                    class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-brand-500" />
+                </div>
+                <div>
+                  <label class="block text-[11px] font-bold text-slate-600 mb-1">O cantidad al azar</label>
+                  <input id="sale-rand" type="number" min="1" max="${freeCount}" placeholder="Ej: 2"
+                    class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-brand-500" />
+                </div>
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <div>
+                  <label class="block text-[11px] font-bold text-slate-600 mb-1">Abono inicial</label>
+                  <input id="sale-pay" type="number" min="0" value="0"
+                    class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-brand-500" />
+                </div>
+                <div>
+                  <label class="block text-[11px] font-bold text-slate-600 mb-1">Método</label>
+                  <select id="sale-method" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-brand-500">
+                    <option value="efectivo">Efectivo</option>
+                    <option value="transferencia">Transferencia</option>
+                  </select>
+                </div>
+              </div>
+              <button type="submit" class="w-full py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-bold transition">
+                Guardar venta
+              </button>
+            </form>
+          </div>
+        </div>
+      `;
+      document.getElementById('modal-close')?.addEventListener('click', closeModal);
+      document.getElementById('sale-form')?.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const name = (document.getElementById('sale-name')?.value || '').trim();
+        const phone = (document.getElementById('sale-phone')?.value || '').trim();
+        const manualRaw = (document.getElementById('sale-nums')?.value || '').trim();
+        const randQty = toInt(document.getElementById('sale-rand')?.value, 0);
+        const payAmt = Math.max(0, toInt(document.getElementById('sale-pay')?.value, 0));
+        const method = document.getElementById('sale-method')?.value || 'efectivo';
+
+        const occupied = getTicketMap();
+        const total = state.config.totalTickets || 100;
+        let tickets = [];
+
+        if (manualRaw) {
+          const parsed = manualRaw.split(/[\s,;]+/).filter(Boolean).map(x => toInt(x, -1));
+          const unique = [...new Set(parsed)];
+          for (const n of unique) {
+            if (n < 0 || n >= total) return showToast(`Número fuera de rango: ${n}`, 'error');
+            if (occupied.has(n)) return showToast(`El número #${padNumber(n)} ya está ocupado.`, 'error');
+          }
+          tickets = unique;
+        } else if (randQty > 0) {
+          const free = [];
+          for (let i = 0; i < total; i++) if (!occupied.has(i)) free.push(i);
+          if (randQty > free.length) return showToast('No hay suficientes cupos libres.', 'error');
+          for (let i = 0; i < randQty; i++) {
+            const idx = Math.floor(Math.random() * free.length);
+            tickets.push(free.splice(idx, 1)[0]);
+          }
+        } else {
+          return showToast('Escribe los números o una cantidad al azar.', 'warning');
+        }
+
+        const sale = {
+          id: 's_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+          name,
+          phone,
+          tickets,
+          payments: payAmt > 0 ? [{ amount: payAmt, method, date: new Date().toISOString() }] : []
+        };
+        state.sales.unshift(sale);
+        saveState();
+        closeModal();
+        showToast(`Cupos asignados a ${name}: ${tickets.map(padNumber).join(', ')}`, 'success');
+        render();
+      });
+    }
+
+    function openAddPaymentModal(saleId) {
+      const sale = state.sales.find(s => s.id === saleId);
+      if (!sale) return;
+      const sum = getSaleSummary(sale);
+      const root = document.getElementById('modal-root');
+      if (!root) return;
+
+      root.innerHTML = `
+        <div class="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-40 flex items-center justify-center p-4">
+          <div class="bg-white rounded-3xl max-w-sm w-full p-6 space-y-4 shadow-2xl">
+            <div class="flex items-center justify-between">
+              <h3 class="text-base font-extrabold text-slate-900">Registrar abono</h3>
+              <button id="modal-close" class="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 font-bold">×</button>
+            </div>
+            <p class="text-xs text-slate-500">${escapeHtml(sale.name)} · Saldo pendiente: <strong class="text-amber-600">${formatMoney(sum.saldoPendiente)}</strong></p>
+            <form id="pay-form" class="space-y-3">
+              <input id="pay-amount" type="number" min="1" max="${sum.saldoPendiente}" value="${sum.saldoPendiente}" required
+                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500" />
+              <select id="pay-method" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-brand-500">
+                <option value="efectivo">Efectivo</option>
+                <option value="transferencia">Transferencia</option>
+              </select>
+              <button type="submit" class="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold transition">
+                Confirmar abono
+              </button>
+            </form>
+          </div>
+        </div>
+      `;
+      document.getElementById('modal-close')?.addEventListener('click', closeModal);
+      document.getElementById('pay-form')?.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const amt = toInt(document.getElementById('pay-amount')?.value, 0);
+        const method = document.getElementById('pay-method')?.value || 'efectivo';
+        if (amt <= 0) return;
+        sale.payments = sale.payments || [];
+        sale.payments.push({ amount: amt, method, date: new Date().toISOString() });
+        saveState();
+        closeModal();
+        showToast(`Abono de ${formatMoney(amt)} registrado.`, 'success');
+        render();
+      });
+    }
+
+    function openConfigModal() {
+      const root = document.getElementById('modal-root');
+      if (!root) return;
+      root.innerHTML = `
+        <div class="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-40 flex items-center justify-center p-4">
+          <div class="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+            <div class="flex items-center justify-between">
+              <h3 class="text-lg font-extrabold text-slate-900">Configuración</h3>
+              <button id="modal-close" class="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 font-bold">×</button>
+            </div>
+            <form id="cfg-form" class="space-y-3">
+              <div>
+                <label class="block text-[11px] font-bold text-slate-600 mb-1">Título</label>
+                <input id="cfg-title" type="text" value="${escapeHtml(state.config.title)}" required
+                  class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
+              </div>
+              <div>
+                <label class="block text-[11px] font-bold text-slate-600 mb-1">Premio</label>
+                <input id="cfg-prize" type="text" value="${escapeHtml(state.config.prize)}" required
+                  class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
+              </div>
+              <div>
+                <label class="block text-[11px] font-bold text-slate-600 mb-1">Valor por boleta</label>
+                <input id="cfg-price" type="number" min="1" value="${state.config.pricePerTicket}" required
+                  class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
+              </div>
+              <div>
+                <label class="block text-[11px] font-bold text-slate-600 mb-1">Indicativo de WhatsApp (ej: +57, +34)</label>
+                <input id="cfg-country-code" type="text" value="${escapeHtml(state.config.defaultCountryCode || '+57')}" required
+                  class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm" />
+              </div>
+              <button type="submit" class="w-full py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-bold transition">
+                Guardar cambios
+              </button>
+            </form>
+            <div class="pt-3 border-t border-slate-100 flex justify-between items-center">
+              <span class="text-[11px] text-slate-400 font-mono">Licencia: ${escapeHtml(state.activationCode || 'LOCAL')}</span>
+              <button id="btn-reset-local" class="text-[11px] font-bold text-rose-600 hover:underline">Cerrar / Nueva rifa</button>
+            </div>
+          </div>
+        </div>
+      `;
+      document.getElementById('modal-close')?.addEventListener('click', closeModal);
+      document.getElementById('cfg-form')?.addEventListener('submit', (e) => {
+        e.preventDefault();
+        state.config.title = (document.getElementById('cfg-title')?.value || state.config.title).trim();
+        state.config.prize = (document.getElementById('cfg-prize')?.value || state.config.prize).trim();
+        state.config.pricePerTicket = Math.max(1, toInt(document.getElementById('cfg-price')?.value, state.config.pricePerTicket));
+        state.config.defaultCountryCode = (document.getElementById('cfg-country-code')?.value || state.config.defaultCountryCode || '+57').trim();
+        saveState();
+        closeModal();
+        showToast('Configuración guardada.', 'success');
+        render();
+      });
+      document.getElementById('btn-reset-local')?.addEventListener('click', () => {
+        localStorage.removeItem(STORAGE_KEY);
+        state = createEmptyState();
+        closeModal();
+        render();
+      });
+    }
+
+    function openTombolaModal() {
+      const kpis = getKPIs();
+      if (state.status === 'LOCKED') {
+        return showToast('Esta rifa ya finalizó y está bloqueada.', 'info');
+      }
+      if (kpis.soldTickets < kpis.totalTickets || kpis.paidTickets < kpis.totalTickets) {
+        return showToast(`Para jugar la tómbola debes tener el 100% vendido (${kpis.pctVendido}%) y el 100% pagado (${kpis.pctPagado}%).`, 'warning');
+      }
+      const root = document.getElementById('modal-root');
+      if (!root) return;
+      let timer = null;
+      let spinning = false;
+
+      root.innerHTML = `
+        <div class="fixed inset-0 bg-slate-900/70 backdrop-blur-sm z-40 flex items-center justify-center p-4">
+          <div class="bg-white rounded-3xl max-w-md w-full p-6 sm:p-8 text-center space-y-5 shadow-2xl">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-extrabold uppercase tracking-wider text-brand-600">Tómbola Oficial</span>
+              <button id="modal-close" class="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 font-bold">×</button>
+            </div>
+            <div id="tombola-display" class="py-10 rounded-3xl bg-gradient-to-br from-slate-900 to-indigo-900 text-white font-mono text-6xl font-black tracking-widest shadow-inner">
+              ${padNumber(0)}
+            </div>
+            <p id="tombola-status" class="text-xs font-semibold text-slate-500">Presiona iniciar para comenzar el sorteo de 60 segundos (6 vueltas mínimas).</p>
+            <button id="btn-start-spin" class="w-full py-3.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white font-extrabold text-sm shadow-md transition">
+              🎲 Iniciar sorteo (60s)
+            </button>
+          </div>
+        </div>
+      `;
+
+      document.getElementById('modal-close')?.addEventListener('click', () => {
+        if (timer) cancelAnimationFrame(timer);
+        closeModal();
+      });
+
+      document.getElementById('btn-start-spin')?.addEventListener('click', () => {
+        if (spinning) return;
+        spinning = true;
+        const btn = document.getElementById('btn-start-spin');
+        const disp = document.getElementById('tombola-display');
+        const st = document.getElementById('tombola-status');
+        if (btn) btn.disabled = true;
+
+        const duration = 60000; // 1 minuto exacto
+        const total = state.config.totalTickets || 100;
+        const winningNumber = Math.floor(Math.random() * total);
+        // Al menos 6 vueltas completas (7 para rifas pequeñas de 2 cifras y 6+ para 1000)
+        const minLaps = total <= 100 ? 7 : 6;
+        const totalSteps = (total * minLaps) + winningNumber;
+        const startTime = performance.now();
+        let lastStep = -1;
+        let lastSoundTime = 0;
+
+        // Curva ease-out cúbica: arranca muy rápido y frena suavemente al final
+        function easeOutCubic(t) {
+          return 1 - Math.pow(1 - t, 3);
+        }
+
+        function frame(now) {
+          const elapsed = now - startTime;
+          const progress = Math.min(1, elapsed / duration);
+          const eased = easeOutCubic(progress);
+          const currentStep = Math.floor(eased * totalSteps);
+          const remaining = Math.max(0, Math.ceil((duration - elapsed) / 1000));
+          const lap = Math.min(minLaps, Math.floor(currentStep / total) + 1);
+
+          if (currentStep !== lastStep) {
+            lastStep = currentStep;
+            const displayNum = currentStep % total;
+            if (disp) disp.textContent = padNumber(displayNum);
+
+            // Sonido rápido limitado a ~25ms para que suene nítido y continuo
+            if (now - lastSoundTime >= 25) {
+              playTickSound();
+              lastSoundTime = now;
+            }
+          }
+
+          if (progress < 1) {
+            if (st) st.textContent = `Girando... vuelta ${lap}/${minLaps} · ${remaining}s restantes`;
+            timer = requestAnimationFrame(frame);
+            return;
+          }
+
+          // Finaliza exactamente en el número ganador
+          if (disp) disp.textContent = padNumber(winningNumber);
+          playWinBell();
+          const owner = getTicketMap().get(winningNumber);
+          const winnerName = owner ? owner.name : 'Sin asignar';
+          if (st) st.textContent = `🏆 ¡Ganador: ${winnerName} (#${padNumber(winningNumber)})!`;
+          state.status = 'LOCKED';
+          state.result = {
+            winningNumber,
+            winnerName,
+            date: new Date().toLocaleString()
+          };
+          saveState();
+          syncRaffleToCloud(true);
+          setTimeout(() => {
+            closeModal();
+            render();
+            showToast(`¡Sorteo finalizado! Ganador: #${padNumber(winningNumber)} (${winnerName})`, 'success');
+          }, 1800);
+        }
+
+        timer = requestAnimationFrame(frame);
+      });
+    }
+
+    function sendWhatsAppReceipt(saleId) {
+      const sale = state.sales.find(s => s.id === saleId);
+      if (!sale) return;
+      const sum = getSaleSummary(sale);
+      const nums = (sale.tickets || []).slice().sort((a, b) => a - b).map(n => `#${padNumber(n)}`).join(', ');
+      const cc = String(state.config.defaultCountryCode || '+57').replace(/\D/g, '');
+      let phoneDigits = normalizePhone(sale.phone || '');
+      if (!phoneDigits) {
+        return showToast('Este participante no tiene teléfono registrado.', 'warning');
+      }
+      if (phoneDigits.length <= 10 && cc) {
+        phoneDigits = cc + phoneDigits;
+      }
+
+      const statusText = sum.status === 'paid'
+        ? 'PAGADO AL 100%'
+        : sum.status === 'partial'
+          ? 'ABONO PARCIAL'
+          : 'PENDIENTE DE PAGO';
+
+      const msg = [
+        `🎟️ *COMPROBANTE - ${state.config.title}*`,
+        `🏆 Premio: ${state.config.prize}`,
+        ``,
+        `👤 Participante: *${sale.name}*`,
+        `🔢 Números: *${nums}*`,
+        `💵 Valor total: ${formatMoney(sum.total)}`,
+        `✅ Abonado: ${formatMoney(sum.paid)}`,
+        sum.saldoPendiente > 0 ? `⏳ Saldo pendiente: *${formatMoney(sum.saldoPendiente)}*` : `✨ Estado: *${statusText}*`,
+        sum.saldoPendiente > 0 ? `📌 Estado: *${statusText}*` : ``,
+        ``,
+        `¡Gracias por participar y mucha suerte! 🍀`
+      ].filter(Boolean).join('\n');
+
+      const waUrl = `https://wa.me/${phoneDigits}?text=${encodeURIComponent(msg)}`;
+      window.open(waUrl, '_blank', 'noopener,noreferrer');
+    }
+
+    function simulateFullDemo() {
+      const names = ['Carlos Pérez', 'Ana Gómez', 'Luis Rodríguez', 'María Torres', 'Jorge Ramírez', 'Laura Díaz', 'Pedro Castro', 'Sofía Morales'];
+      const map = getTicketMap();
+      const total = state.config.totalTickets || 100;
+      const free = [];
+      for (let i = 0; i < total; i++) if (!map.has(i)) free.push(i);
+      if (free.length === 0) return showToast('La rifa ya está al 100%.', 'info');
+
+      let i = 0;
+      while (free.length > 0) {
+        const take = Math.min(free.length, 1 + Math.floor(Math.random() * 5));
+        const tickets = [];
+        for (let k = 0; k < take; k++) {
+          const idx = Math.floor(Math.random() * free.length);
+          tickets.push(free.splice(idx, 1)[0]);
+        }
+        const name = `${names[i % names.length]} #${i + 1}`;
+        const price = tickets.length * (Number(state.config.pricePerTicket) || 10000);
+        const method = i % 2 === 0 ? 'transferencia' : 'efectivo';
+        state.sales.push({
+          id: 'demo_' + Date.now() + '_' + i,
+          name,
+          phone: '300' + String(1000000 + i).slice(0, 7),
+          tickets,
+          payments: [{ amount: price, method, date: new Date().toISOString() }]
+        });
+        i++;
+      }
+      saveState();
+      syncRaffleToCloud(true);
+      showToast('⚡ Rifa completada al 100% para pruebas.', 'success');
+      render();
+    }
+
+    // =========================================================================
+    // EVENTOS DEL SHELL PRINCIPAL
+    // =========================================================================
+    function bindMainEvents() {
+      document.querySelectorAll('.tab-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.activeTab = btn.dataset.tab;
+          saveState(true);
+          render();
+        });
+      });
+
+      document.getElementById('btn-open-config')?.addEventListener('click', openConfigModal);
+      document.getElementById('btn-demo-fill')?.addEventListener('click', simulateFullDemo);
+      document.getElementById('btn-open-tombola')?.addEventListener('click', openTombolaModal);
+      document.getElementById('btn-new-sale')?.addEventListener('click', openNewSaleModal);
+
+      document.getElementById('org-search')?.addEventListener('input', (e) => {
+        state.ui.search = e.target.value;
+        saveState(true);
+        render();
+        const input = document.getElementById('org-search');
+        if (input) { input.focus(); input.setSelectionRange(input.value.length, input.value.length); }
+      });
+
+      document.querySelectorAll('.filter-status-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.ui.statusFilter = btn.dataset.status;
+          saveState(true);
+          render();
+        });
+      });
+
+      document.querySelectorAll('.filter-method-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.ui.methodFilter = btn.dataset.method;
+          saveState(true);
+          render();
+        });
+      });
+
+      document.querySelectorAll('.btn-add-pay').forEach(btn => {
+        btn.addEventListener('click', () => openAddPaymentModal(btn.dataset.payId));
+      });
+
+      document.querySelectorAll('.btn-wa-receipt').forEach(btn => {
+        btn.addEventListener('click', () => sendWhatsAppReceipt(btn.dataset.waId));
+      });
+
+      document.querySelectorAll('.btn-del-sale').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const id = btn.dataset.delId;
+          state.sales = state.sales.filter(s => s.id !== id);
+          saveState();
+          showToast('Participante eliminado.', 'info');
+          render();
+        });
+      });
+
+      document.getElementById('board-search')?.addEventListener('input', (e) => {
+        state.ui.boardSearch = e.target.value;
+        render();
+        const input = document.getElementById('board-search');
+        if (input) { input.focus(); input.setSelectionRange(input.value.length, input.value.length); }
+      });
+
+      document.querySelectorAll('.board-num-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const num = toInt(btn.dataset.num, 0);
+          const owner = getTicketMap().get(num);
+          if (owner) {
+            const s = getSaleSummary(owner);
+            if (isPublicViewerMode) {
+              showToast(`#${padNumber(num)} está ocupado (${s.status === 'paid' ? 'Pagado' : 'Reservado'}).`, 'info');
+            } else {
+              showToast(`#${padNumber(num)} · ${owner.name} (${s.status === 'paid' ? 'Pagado' : 'Saldo ' + formatMoney(s.saldoPendiente)})`, 'info');
+            }
+          } else {
+            showToast(`#${padNumber(num)} está disponible.`, 'success');
+          }
+        });
+      });
+
+      document.getElementById('btn-sync-cloud')?.addEventListener('click', async () => {
+        if (!db) return showToast('Firebase no está conectado.', 'warning');
+        showToast('Sincronizando con Firebase...', 'info');
+        await syncRaffleToCloud(true);
+        if (cloudSyncStatus === 'synced') {
+          showToast('☁️ Rifa guardada en la nube. ¡Enlace público listo!', 'success');
+          render();
+        } else {
+          showToast('Error al sincronizar. Revisa las reglas de Firestore.', 'error');
+        }
+      });
+
+      document.getElementById('btn-copy-link')?.addEventListener('click', copyPublicLink);
+
+      document.getElementById('public-lookup-form')?.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const qRaw = (document.getElementById('public-query-input')?.value || '').trim();
+        state.ui.publicQuery = qRaw;
+        state.ui.publicSearched = true;
+        const qText = normalizeText(qRaw);
+        const qPhone = normalizePhone(qRaw);
+
+        state.ui.publicMatchIds = state.sales
+          .filter(s => {
+            const nameMatch = qText && normalizeText(s.name) === qText;
+            const phoneMatch = qPhone.length >= 6 && normalizePhone(s.phone) === qPhone;
+            return nameMatch || phoneMatch;
+          })
+          .map(s => s.id);
+        render();
+      });
+    }
+
+    // Arranque
+    if (isPublicViewerMode) {
+      loadPublicRaffleFromCloud();
+    } else {
+      render();
+      if (state.status !== 'UNACTIVATED') {
+        syncRaffleToCloud(false);
+      }
+    }
+  </script>
+</body>
+</html>
