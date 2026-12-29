@@ -1414,16 +1414,11 @@
         let lastStep = -1;
         let lastSoundTime = 0;
 
-        // Curva ease-out cúbica: arranca muy rápido y frena suavemente al final
-        function easeOutCubic(t) {
-          return 1 - Math.pow(1 - t, 3);
-        }
-
         function frame(now) {
           const elapsed = now - startTime;
           const progress = Math.min(1, elapsed / duration);
-          const eased = easeOutCubic(progress);
-          const currentStep = Math.floor(eased * totalSteps);
+          // Velocidad constante durante los 60 segundos (sin frenar al final)
+          const currentStep = Math.floor(progress * totalSteps);
           const remaining = Math.max(0, Math.ceil((duration - elapsed) / 1000));
           const lap = Math.min(minLaps, Math.floor(currentStep / total) + 1);
 
